@@ -1,0 +1,248 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cache-service-config
+  namespace: queriai
+data:
+  SERVER_PORT: "8086"
+  SPRING_PROFILES_ACTIVE: "prod"
+  KAFKA_BROKERS: "kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092"
+  HAZELCAST_MEMBERS: "cache-service.queriai.svc.cluster.local"
+  ZIPKIN_ENDPOINT: "http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE: "0.1"
+  # Cache tuning (override defaults)
+  CACHE_QUERY_RESULTS_TTL_SECONDS:    "300"
+  CACHE_AI_RESPONSES_TTL_SECONDS:     "600"
+  CACHE_SCHEMA_METADATA_TTL_SECONDS:  "3600"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cache-service
+  namespace: queriai
+  labels:
+    app: cache-service
+    tier: caching
+spec:
+  # MINIMUM 2 replicas — Hazelcast requires 2+ for backup partitions (HA).
+  # With 1 replica, the health indicator returns DOWN.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cache-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: cache-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8086"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: cache-service
+      containers:
+        - name: cache-service
+          image: queriai/cache-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8086
+              name: http
+            - containerPort: 5703
+              name: hazelcast
+          # Cache service is MEMORY-BOUND — Hazelcast stores all data in heap.
+          # Size based on: (10K entries × 2KB avg) + (5K × 1KB) + JVM overhead
+          # → ~50MB data + ~300MB JVM = ~512MB request, 1Gi limit
+          resources:
+            requests:
+              cpu:    "250m"
+              memory: "512Mi"
+            limits:
+              cpu:    "500m"
+              memory: "1Gi"
+          envFrom:
+            - configMapRef:
+                name: cache-service-config
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8086
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8086
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8086
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          # REQUIRED (not preferred) — cache pods MUST be on different nodes.
+          # This ensures Hazelcast backups are truly on different machines.
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [cache-service]
+              topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cache-service
+  namespace: queriai
+  labels:
+    app: cache-service
+spec:
+  # ClusterIP — internal only, accessed by Orchestrator and other services
+  # NOT exposed through the API Gateway to external clients
+  type: ClusterIP
+  selector:
+    app: cache-service
+  ports:
+    - name: http
+      port: 8086
+      targetPort: 8086
+    - name: hazelcast
+      port: 5703
+      targetPort: 5703
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cache-service-hpa
+  namespace: queriai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cache-service
+  # Cache scales on memory (primary driver) and CPU (secondary).
+  # Scale range: 2 (min for Hazelcast HA) → 6 pods.
+  # Each new pod increases total heap and adds Hazelcast partitions.
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 70    # scale before OOM — Hazelcast heap pressure
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      # Very conservative scale-down: Hazelcast rebalances partitions on
+      # member leave, which causes a brief spike. Wait 5min before removing.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cache-service-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: cache-service
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Internal services that read/write the cache
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orchestrator
+        - podSelector:
+            matchLabels:
+              app: ai-agent
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8086
+    # Hazelcast clustering between cache pods
+    - from:
+        - podSelector:
+            matchLabels:
+              app: cache-service
+      ports:
+        - port: 5703
+    # Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8086
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    - to:
+        - podSelector:
+            matchLabels:
+              app: cache-service
+      ports:
+        - port: 5703
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

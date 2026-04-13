@@ -1,0 +1,111 @@
+server:
+  port: 8888       # Spring Cloud Config Server conventional port
+  shutdown: graceful
+
+spring:
+  application:
+    name: config-server
+  profiles:
+    # 'native' activates the classpath:/config fallback when CONFIG_GIT_URI is not set.
+    # In production, set CONFIG_GIT_URI to override with a real git backend.
+    active: ${CONFIG_PROFILE:native}
+
+  # ── Config Server backend ───────────────────────────────────────────────
+  cloud:
+    config:
+      server:
+        # ── OPTION A: Git-backed (recommended for production) ─────────────
+        # All service configs live in a Git repo.
+        # Supports branches for environments (main=prod, develop=staging).
+        # CONFIG_GIT_URI must be explicitly set; no unsafe local fallback.
+        git:
+          uri:             ${CONFIG_GIT_URI:}
+          default-label:   ${CONFIG_GIT_BRANCH:main}
+          clone-on-start:  true
+          timeout:         10
+          skip-ssl-validation: ${CONFIG_GIT_SKIP_SSL:false}
+          # For private repos:
+          username:        ${GIT_USERNAME:}
+          password:        ${GIT_PASSWORD:}
+          # Search paths: look in per-service subdirectories
+          search-paths:
+            - '{application}'    # /api-gateway/, /orchestrator/, etc.
+            - 'shared'           # /shared/ for cross-service properties
+
+        # ── OPTION B: Native filesystem (for local dev / K8s ConfigMap mount) ─
+        # Active when CONFIG_GIT_URI is empty — serves configs from classpath:/config
+        native:
+          search-locations: classpath:/config
+
+      # Fail-fast: if Config Server is unreachable at startup, clients fail
+      # immediately rather than starting with potentially stale config.
+      fail-fast: true
+
+    # ── Spring Cloud Bus (Kafka transport) ──────────────────────────────
+    # POST /actuator/busrefresh → publishes RefreshRemoteApplicationEvent
+    # → all microservices with @RefreshScope reload their config live.
+    bus:
+      enabled: true
+      destination: config-refresh    # Kafka topic name
+
+  # ── Kafka for Cloud Bus ─────────────────────────────────────────────────
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      group-id: config-server-bus
+      auto-offset-reset: latest
+
+  # ── Security ────────────────────────────────────────────────────────────
+  # Basic auth protects all config endpoints.
+  # Microservices pass these credentials in their bootstrap.yml.
+  security:
+    user:
+      name:     ${CONFIG_SERVER_USER:configuser}
+      password: ${CONFIG_SERVER_PASSWORD:configpass}
+      roles:    CONFIG_CLIENT
+
+  # ── Encryption ──────────────────────────────────────────────────────────
+  # Values prefixed with {cipher} in config files are decrypted on the fly.
+  # Store your encrypt.key in a K8s Secret — never in Git.
+  # Encrypt a value: POST /encrypt  body=plaintext
+  # Decrypt a value: POST /decrypt  body={cipher}...
+  encrypt:
+    key: 5367566B59703373367639792F423F4528482B4D6251655468576D5A71347437
+
+# ── Actuator ─────────────────────────────────────────────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,refresh,busrefresh,env
+  endpoint:
+    health:
+      show-details: always
+    busrefresh:
+      enabled: true
+    refresh:
+      enabled: true
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:0.1}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka
+# ── Logging ───────────────────────────────────────────────────────────────
+logging:
+  level:
+    com.queriai.config:                 DEBUG
+    org.springframework.cloud.config:   INFO
+    org.springframework.security:       WARN
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

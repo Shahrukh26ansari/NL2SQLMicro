@@ -1,0 +1,126 @@
+server:
+  port: 8084
+  shutdown: graceful   # drain in-flight requests before pod terminates
+
+spring:
+  application:
+    name: mcp-connector-service
+
+  # Disable Spring's auto DataSource — we manage our own pools via Factory
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+
+  # ── Kafka ──────────────────────────────────────────────────────────────────
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: 1                 # Leader ack only — acceptable for audit events
+      retries: 3
+      properties:
+        spring.json.add.type.headers: false
+        linger.ms: 5          # Micro-batching for throughput
+        compression.type: snappy
+    properties:
+      security.protocol: ${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+
+# ── Connector Pool (Hazelcast-backed) ─────────────────────────────────────
+# Stores live DataSource / MongoClient references in a distributed map.
+# TTL: 30min idle → connector evicted and closed.
+# Near-cache: replicas get a local copy to avoid network roundtrips.
+mcp:
+  connector-pool:
+    ttl-minutes: 30
+    max-size: 200            # max simultaneous distinct DB connections across all pods
+    near-cache-enabled: true
+    near-cache-ttl-seconds: 60
+
+  # Connection pool config applied to every HikariCP DataSource we create
+  hikari:
+    max-pool-size: 5         # per-database; keep small — read-only queries
+    min-idle: 1
+    connection-timeout-ms: 10000
+    idle-timeout-ms: 600000
+    max-lifetime-ms: 1800000
+    query-timeout-seconds: 10
+    read-only: true          # ALL connections are read-only
+
+  # SQL safety limits
+  query:
+    max-rows: 1000
+    default-limit: 500
+
+  # Kafka topics this service produces to
+  kafka:
+    topic-query-executed: mcp-query-executed
+    topic-connector-event: mcp-connector-events
+    topic-system-errors:   system-errors
+
+# ── Resilience4j ─────────────────────────────────────────────────────────
+resilience4j:
+  circuitbreaker:
+    configs:
+      db-default:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 3
+        automaticTransitionFromOpenToHalfOpenEnabled: true
+        recordExceptions:
+          - java.sql.SQLException
+          - com.mongodb.MongoException
+          - java.net.ConnectException
+          - java.util.concurrent.TimeoutException
+    instances:
+      mysql-cb:    { baseConfig: db-default }
+      postgres-cb: { baseConfig: db-default }
+      mongodb-cb:  { baseConfig: db-default }
+
+  retry:
+    configs:
+      db-retry:
+        maxAttempts: 2
+        waitDuration: 500ms
+        retryExceptions:
+          - java.net.ConnectException
+          - java.sql.SQLTransientConnectionException
+    instances:
+      mysql-retry:    { baseConfig: db-retry }
+      postgres-retry: { baseConfig: db-retry }
+
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 15s
+
+# ── Actuator ──────────────────────────────────────────────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+# ── Logging ───────────────────────────────────────────────────────────────
+logging:
+  level:
+    com.queriai.mcp: DEBUG
+    com.zaxxer.hikari: WARN
+    org.mongodb: WARN
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

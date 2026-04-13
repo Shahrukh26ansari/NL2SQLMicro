@@ -1,0 +1,150 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus"
+    },
+    {
+      "name": "DS_MYSQL",
+      "label": "MySQL Monitoring DB",
+      "type": "datasource",
+      "pluginId": "mysql"
+    }
+  ],
+  "title": "QueryAI – AI Monitoring Dashboard",
+  "uid":   "queriai-ai-monitoring",
+  "schemaVersion": 38,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-24h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total AI Requests (24h)",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "sum(increase(ai_requests_total[24h]))",
+        "legendFormat": "Total Requests"
+      }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Error Rate (24h)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "sum(increase(ai_requests_total{success='false'}[24h])) / sum(increase(ai_requests_total[24h])) * 100",
+        "legendFormat": "Error %"
+      }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "steps": [
+              { "color": "green",  "value": 0   },
+              { "color": "yellow", "value": 5   },
+              { "color": "red",    "value": 10  }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Avg Latency (24h)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "avg(rate(ai_latency_ms_sum[24h]) / rate(ai_latency_ms_count[24h]))",
+        "legendFormat": "Avg Latency"
+      }],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Cache Hit Rate (24h)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "sum(increase(ai_requests_total{success='true',cache_hit='true'}[24h])) / sum(increase(ai_requests_total[24h])) * 100",
+        "legendFormat": "Cache Hit %"
+      }],
+      "fieldConfig": { "defaults": { "unit": "percent" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Requests per Provider (over time)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "sum by (provider) (rate(ai_requests_total[5m]))",
+        "legendFormat": "{{provider}}"
+      }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "AI Latency p95 per Provider",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "histogram_quantile(0.95, sum by (provider, le) (rate(ai_latency_ms_bucket[5m])))",
+        "legendFormat": "p95 {{provider}}"
+      }],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 7,
+      "type": "barchart",
+      "title": "Token Usage by Provider (last 7 days)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": "${DS_MYSQL}",
+      "targets": [{
+        "rawSql": "SELECT ai_provider, SUM(total_tokens) AS total_tokens FROM ai_request_metric WHERE created_at >= NOW() - INTERVAL 7 DAY GROUP BY ai_provider ORDER BY total_tokens DESC",
+        "format": "table"
+      }]
+    },
+    {
+      "id": 8,
+      "type": "barchart",
+      "title": "Estimated Daily Cost (USD)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": "${DS_MYSQL}",
+      "targets": [{
+        "rawSql": "SELECT DATE(created_at) AS day, ai_provider, SUM(estimated_cost_usd) AS cost FROM ai_request_metric WHERE created_at >= NOW() - INTERVAL 30 DAY GROUP BY DATE(created_at), ai_provider ORDER BY day DESC",
+        "format": "table"
+      }]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "DB Query Latency by Type",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "histogram_quantile(0.95, sum by (dbType, le) (rate(db_execution_ms_bucket[5m])))",
+        "legendFormat": "p95 {{dbType}}"
+      }],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "DB Query Errors per Type",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "datasource": "${DS_PROMETHEUS}",
+      "targets": [{
+        "expr": "sum by (dbType) (rate(db_queries_total{success='false'}[5m]))",
+        "legendFormat": "errors {{dbType}}"
+      }]
+    }
+  ]
+}

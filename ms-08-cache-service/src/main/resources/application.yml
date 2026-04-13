@@ -1,0 +1,85 @@
+server:
+  port: 8087
+  shutdown: graceful
+
+spring:
+  application:
+    name: cache-service
+  cache:
+    type: hazelcast
+  config:
+    import: "configserver:http://localhost:8888"
+  cloud:
+    config:
+      username: configuser
+      password: configpass
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: 1
+      retries: 3
+      properties:
+        spring.json.add.type.headers: false
+        linger.ms: 10
+        compression.type: snappy
+
+# ── Cache configuration ────────────────────────────────────────────────────
+cache:
+  # Query result cache  — keyed by SHA-256(normalizedQuery + dbType + aiProvider)
+  query-results:
+    map-name:       query-results
+    ttl-seconds:    300         # 5 min — balance freshness vs DB load
+    max-size:       10000       # per node; ~10K entries × ~2KB avg = ~20MB
+    near-cache-ttl: 30          # local near-cache TTL in seconds
+
+  # AI response cache — keyed by SHA-256(normalizedQuery + aiProvider)
+  # Longer TTL: AI responses are expensive to generate and change rarely
+  ai-responses:
+    map-name:       ai-responses
+    ttl-seconds:    600         # 10 min
+    max-size:       5000
+    near-cache-ttl: 60
+
+  # Schema metadata cache — DB schema descriptions for AI prompts
+  # Longest TTL: schema rarely changes
+  schema-metadata:
+    map-name:       schema-metadata
+    ttl-seconds:    3600        # 1 hour
+    max-size:       500
+    near-cache-ttl: 300
+
+  kafka:
+    topic-cache-events: cache-events    # hit/miss events for monitoring
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,caches
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+
+eureka:
+  client:
+    enabled: false
+  enabled: false
+
+logging:
+  level:
+    com.queriai.cache: DEBUG
+    com.hazelcast: WARN
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

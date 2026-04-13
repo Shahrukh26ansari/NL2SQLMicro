@@ -1,0 +1,27 @@
+# ══════════════════════════════════════════════════════════════
+#  Cache Service — managed configuration
+# ══════════════════════════════════════════════════════════════
+
+server:
+  port: 8086
+
+spring:
+  application:
+    name: cache-service
+
+cache:
+  query-results:
+    map-name:       query-results
+    ttl-seconds:    300
+    max-size:       10000
+    near-cache-ttl: 30
+  ai-responses:
+    map-name:       ai-responses
+    ttl-seconds:    600
+    max-size:       5000
+    near-cache-ttl: 60
+  schema-metadata:
+    map-name:       schema-metadata
+    ttl-seconds:    3600
+    max-size:       500
+    near-cache-ttl: 300

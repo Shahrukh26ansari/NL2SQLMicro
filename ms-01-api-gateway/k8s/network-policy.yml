@@ -1,0 +1,41 @@
+# ── NetworkPolicy ─────────────────────────────────────────────────────────────
+# Enforces the "Gateway as sole entry point" rule at the network layer.
+# All internal microservices ONLY accept traffic from the gateway pod.
+# This ensures X-User-Id headers can be fully trusted downstream.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-gateway-network-policy
+  namespace: queriai
+spec:
+  # Gateway: accepts inbound from anywhere (Ingress), egress to internal services
+  podSelector:
+    matchLabels:
+      app: api-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: queriai
+      ports:
+        - port: 8081   # orchestrator
+        - port: 8082   # gatekeeper
+        - port: 8083   # mcp-connector
+        - port: 8084   # ai-monitoring
+        - port: 8085   # auth
+        - port: 8888   # config
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: observability
+      ports:
+        - port: 9411   # zipkin
+    # Allow Hazelcast cluster traffic
+    - ports:
+        - port: 5701

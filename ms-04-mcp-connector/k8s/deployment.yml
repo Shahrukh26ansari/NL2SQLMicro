@@ -1,0 +1,203 @@
+# ═══════════════════════════════════════════════════════════════
+#  Deployment — mcp-connector
+# ═══════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-connector
+  namespace: queriai
+  labels:
+    app: mcp-connector
+    version: "1.0.0"
+    tier: data-access
+spec:
+  replicas: 2                 # minimum 2 for HA; HPA scales up from here
+  selector:
+    matchLabels:
+      app: mcp-connector
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0       # zero-downtime: new pod ready before old is removed
+  template:
+    metadata:
+      labels:
+        app: mcp-connector
+        version: "1.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8083"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      # Allow 60s for graceful shutdown (drain active DB queries)
+      terminationGracePeriodSeconds: 60
+
+      # Spread pods across nodes for HA
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: mcp-connector
+
+      containers:
+        - name: mcp-connector
+          image: queriai/mcp-connector:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8083
+              name: http
+            - containerPort: 5702
+              name: hazelcast     # Hazelcast cluster port
+
+          # ── Resources ──────────────────────────────────────────────
+          # MCP service is CPU-moderate (JDBC/Mongo I/O) and memory-moderate
+          # (HikariCP + MongoClient pools). Tune from Grafana p99 observations.
+          resources:
+            requests:
+              cpu:    "500m"
+              memory: "512Mi"
+            limits:
+              cpu:    "1000m"
+              memory: "1Gi"
+
+          # ── Environment ────────────────────────────────────────────
+          envFrom:
+            - configMapRef:
+                name: mcp-connector-config
+            - secretRef:
+                name: mcp-connector-secret
+
+          # ── Probes ─────────────────────────────────────────────────
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8083
+            failureThreshold: 12   # 60s start window (JVM + connection pool init)
+            periodSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8083
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 5
+
+          # readinessProbe returns DOWN when a circuit breaker is OPEN
+          # → pod removed from load balancer until DB recovers
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8083
+            periodSeconds: 5
+            failureThreshold: 2
+            timeoutSeconds: 3
+
+          # ── Security ───────────────────────────────────────────────
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [mcp-connector]
+                topologyKey: topology.kubernetes.io/zone
+
+---
+# ═══════════════════════════════════════════════════════════════
+#  Service — ClusterIP (internal only; exposed via API Gateway)
+# ═══════════════════════════════════════════════════════════════
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-connector-service
+  namespace: queriai
+  labels:
+    app: mcp-connector
+spec:
+  type: ClusterIP
+  selector:
+    app: mcp-connector
+  ports:
+    - name: http
+      port: 8083
+      targetPort: 8083
+    - name: hazelcast
+      port: 5702
+      targetPort: 5702
+
+---
+# ═══════════════════════════════════════════════════════════════
+#  HorizontalPodAutoscaler
+#
+#  Scaling rationale for the MCP service:
+#    - Each pod holds its own connector pool (up to 200 connectors)
+#    - Scaling out = more parallel DB connections, not bigger pools
+#    - CPU trigger covers query processing load
+#    - Memory trigger covers HikariCP + MongoClient pool growth
+#
+#  Scale range: 2 (min HA) → 8 pods
+#  At 8 pods × 200 connectors = 1600 max distinct DB connections.
+# ═══════════════════════════════════════════════════════════════
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mcp-connector-hpa
+  namespace: queriai
+  labels:
+    app: mcp-connector
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mcp-connector
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65     # lower than gateway — DB work is CPU-lighter
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75     # connection pools hold live sockets
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60    # wait 60s before scaling up (avoid churn)
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 120   # wait 2min before scale-down
+      policies:                         # connectors need time to drain
+        - type: Pods
+          value: 1
+          periodSeconds: 120

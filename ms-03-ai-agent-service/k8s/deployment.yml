@@ -1,0 +1,243 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-agent-config
+  namespace: queriai
+data:
+  SERVER_PORT:            "8084"
+  SPRING_PROFILES_ACTIVE: "prod"
+  KAFKA_BROKERS:          "kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092"
+  CONFIG_SERVER_URI:      "http://config-server.queriai.svc.cluster.local:8888"
+  OLLAMA_BASE_URL:        "http://ollama.queriai.svc.cluster.local:11434"
+  OLLAMA_MODEL:           "llama3.2"
+  ZIPKIN_ENDPOINT:        "http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE:    "0.1"
+  AI_AGENT_FALLBACK_PROVIDER: "OPENAI"
+  AI_AGENT_QUERY_LIMITS_MAX_ROWS: "500"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-agent-secret
+  namespace: queriai
+type: Opaque
+data:
+  # All sensitive AI API keys — inject from Vault/AWS Secrets Manager in prod
+  # echo -n "sk-..." | base64
+  OPENAI_API_KEY:    c2stcGxhY2Vob2xkZXI=
+  ANTHROPIC_API_KEY: c2stYW50LXBsYWNlaG9sZGVy
+  CONFIG_SERVER_USER:     Y29uZmlndXNlcg==
+  CONFIG_SERVER_PASSWORD: Y29uZmlncGFzcw==
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-agent-service
+  namespace: queriai
+  labels:
+    app: ai-agent-service
+    tier: ai
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ai-agent-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: ai-agent-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8084"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 60   # allow in-flight AI calls to complete
+      containers:
+        - name: ai-agent-service
+          image: queriai/ai-agent-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8084
+              name: http
+          # AI Agent is I/O-bound (waiting on external APIs).
+          # CPU is moderate; memory is higher for Spring AI + response buffers.
+          resources:
+            requests:
+              cpu:    "300m"
+              memory: "512Mi"
+            limits:
+              cpu:    "800m"
+              memory: "1Gi"
+          envFrom:
+            - configMapRef:
+                name: ai-agent-config
+            - secretRef:
+                name: ai-agent-secret
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8084
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8084
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness DOWN when all CB are OPEN (no AI provider available)
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8084
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [ai-agent-service]
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-agent-service
+  namespace: queriai
+spec:
+  type: ClusterIP
+  selector:
+    app: ai-agent-service
+  ports:
+    - name: http
+      port: 8084
+      targetPort: 8084
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ai-agent-hpa
+  namespace: queriai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ai-agent-service
+  # AI Agent is mostly I/O-bound — scale based on CPU (connection threads)
+  # not memory. Scale-up aggressively on traffic spike.
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-agent-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: ai-agent-service
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orchestrator
+      ports:
+        - port: 8084
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8084
+  egress:
+    # Kafka events
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    # Config Server
+    - to:
+        - podSelector:
+            matchLabels:
+              app: config-server
+      ports:
+        - port: 8888
+    # Ollama (local LLM — within cluster)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: ollama
+      ports:
+        - port: 11434
+    # Cloud AI APIs (OpenAI, Anthropic, Gemini — external HTTPS)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - port: 443
+    # Zipkin
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    # DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

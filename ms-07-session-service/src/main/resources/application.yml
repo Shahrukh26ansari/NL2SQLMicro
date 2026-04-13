@@ -1,0 +1,73 @@
+server:
+  port: 8088
+  shutdown: graceful
+
+spring:
+  application:
+    name: session-service
+
+  # Spring Session backed by Hazelcast
+  session:
+    store-type: hazelcast
+    hazelcast:
+      map-name: queriai-sessions
+    timeout: 30m     # idle session timeout
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: 1
+      retries: 3
+      properties:
+        spring.json.add.type.headers: false
+        linger.ms: 5
+        compression.type: snappy
+
+# ── Session configuration ─────────────────────────────────────────────────
+session:
+  # Hazelcast map settings
+  hazelcast:
+    map-name: queriai-sessions
+    port: 5704             # Hazelcast cluster port for this service
+
+  # Session TTL — how long since last activity before auto-expiry
+  ttl-minutes: 30
+
+  # Max history entries stored per session (rolling window)
+  max-history-entries: 20
+
+  # Kafka topics
+  kafka:
+    topic-session-events: session-events
+
+# ── JWT (for userId extraction from Bearer token) ─────────────────────────
+app:
+  jwt:
+    secret: 5367566B59703373367639792F423F4528482B4D6251655468576D5A71347437
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.queriai.session: DEBUG
+    com.hazelcast: WARN
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

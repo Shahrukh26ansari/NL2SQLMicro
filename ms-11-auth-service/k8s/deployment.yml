@@ -1,0 +1,273 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-service-config
+  namespace: queriai
+  labels:
+    app: auth-service
+    tier: security
+data:
+  SERVER_PORT:            "8089"
+  SPRING_PROFILES_ACTIVE: "prod"
+  KAFKA_BROKERS:          "kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092"
+  CONFIG_SERVER_URI:      "http://config-server.queriai.svc.cluster.local:8888"
+  AUTH_DB_URL:            "jdbc:mysql://mysql.queriai.svc.cluster.local:3306/auth_db?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true"
+  AUTH_DB_USER:           "authuser"
+  ZIPKIN_ENDPOINT:        "http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE:    "0.1"
+  CORS_ORIGINS:           "https://app.queriai.com"
+  # Token expiry
+  JWT_ACCESS_EXPIRY_MS:   "86400000"    # 24 hours
+  JWT_REFRESH_EXPIRY_MS:  "604800000"   # 7 days
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: auth-service-secret
+  namespace: queriai
+  labels:
+    app: auth-service
+type: Opaque
+data:
+  # ⚠️ Replace ALL values before deploying to production
+  # echo -n "your-secret" | base64
+
+  # JWT signing secret (min 32 chars)
+  # echo -n "change-me-in-production-must-be-32-chars-min!!" | base64
+  JWT_SECRET:             Y2hhbmdlLW1lLWluLXByb2R1Y3Rpb24tbXVzdC1iZS0zMi1jaGFycy1taW4hIQ==
+
+  # MySQL password for auth_db
+  AUTH_DB_PASSWORD:       YXV0aHBhc3M=
+
+  # Config Server credentials
+  CONFIG_SERVER_USER:     Y29uZmlndXNlcg==
+  CONFIG_SERVER_PASSWORD: Y29uZmlncGFzcw==
+
+  # Seed user passwords — change immediately after first deploy
+  # echo -n "Admin@123!" | base64
+  SEED_ADMIN_PASSWORD:    QWRtaW5AMTIzIQ==
+  SEED_ANALYST_PASSWORD:  QW5hbHlzdEAxMjMh
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: queriai
+  labels:
+    app: auth-service
+    tier: security
+spec:
+  # Auth is critical — 2 replicas minimum for HA
+  replicas: 2
+  selector:
+    matchLabels:
+      app: auth-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0    # never reduce capacity during rollout
+  template:
+    metadata:
+      labels:
+        app: auth-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8089"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: auth-service
+      containers:
+        - name: auth-service
+          image: queriai/auth-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8089
+              name: http
+          # Auth service is lightweight: JWT ops + MySQL queries
+          resources:
+            requests:
+              cpu:    "200m"
+              memory: "256Mi"
+            limits:
+              cpu:    "400m"
+              memory: "512Mi"
+          envFrom:
+            - configMapRef:
+                name: auth-service-config
+            - secretRef:
+                name: auth-service-secret
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8089
+            # Allow 60s for Flyway migrations on cold start
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8089
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8089
+            periodSeconds: 5
+            failureThreshold: 2
+            timeoutSeconds: 3
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          # Required: auth pods must be on different nodes for HA
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [auth-service]
+              topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: queriai
+  labels:
+    app: auth-service
+spec:
+  type: ClusterIP
+  selector:
+    app: auth-service
+  ports:
+    - name: http
+      port: 8089
+      targetPort: 8089
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: auth-service-hpa
+  namespace: queriai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: auth-service
+  # Auth scales conservatively — it's lightweight and not the bottleneck
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 120
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+---
+# ── Network Policy ─────────────────────────────────────────────────────────
+# Auth Service is security-critical.
+# Only the API Gateway is allowed to call it from outside.
+# Intra-cluster: only specific trusted services.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auth-service-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: auth-service
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # API Gateway routes /api/auth/* here (login, refresh, validate)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8089
+    # Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8089
+  egress:
+    # MySQL — user and token storage
+    - to:
+        - podSelector:
+            matchLabels:
+              app: mysql
+      ports:
+        - port: 3306
+    # Kafka — auth events
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    # Config Server (optional — fail-fast=false so not mandatory)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: config-server
+      ports:
+        - port: 8888
+    # Zipkin tracing
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    # DNS resolution
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

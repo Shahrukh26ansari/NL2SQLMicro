@@ -1,0 +1,33 @@
+# ── ConfigMap: non-sensitive configuration ────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-config
+  namespace: queriai
+  labels:
+    app: api-gateway
+    tier: gateway
+data:
+  SPRING_APPLICATION_NAME: "api-gateway"
+  SERVER_PORT: "8080"
+
+  # Downstream service URIs (using K8s DNS service names)
+  ORCHESTRATOR_URI:  "http://orchestrator-service.queriai.svc.cluster.local:8081"
+  GATEKEEPER_URI:    "http://gatekeeper-service.queriai.svc.cluster.local:8082"
+  MCP_URI:           "http://mcp-connector-service.queriai.svc.cluster.local:8083"
+  MONITORING_URI:    "http://ai-monitoring-service.queriai.svc.cluster.local:8084"
+  AUTH_URI:          "http://auth-service.queriai.svc.cluster.local:8085"
+  CONFIG_URI:        "http://config-service.queriai.svc.cluster.local:8888"
+
+  # Observability
+  ZIPKIN_ENDPOINT:    "http://zipkin.observability.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE: "0.1"   # 10% sampling in production
+
+  # CORS: Angular frontend origin
+  CORS_ORIGINS: "https://queriai.yourdomain.com"
+
+  # Eureka: disabled — using K8s DNS-based discovery
+  EUREKA_ENABLED: "false"
+
+  # Logging
+  LOGGING_LEVEL_COM_QUERIAI_GATEWAY: "INFO"

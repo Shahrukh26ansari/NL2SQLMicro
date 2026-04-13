@@ -1,0 +1,34 @@
+# ══════════════════════════════════════════════════════════════
+#  API Gateway — Auth Service route addition
+#
+#  Add this route block to the api-gateway/application.yml
+#  in your Config Server repository (config/api-gateway/application.yml).
+#
+#  This exposes /api/auth/** to the Angular frontend via the Gateway.
+#  The JwtAuth filter is EXCLUDED — this IS the auth endpoint (no token yet).
+# ══════════════════════════════════════════════════════════════
+
+# Add under spring.cloud.gateway.routes:
+
+- id: auth-service
+  uri: ${AUTH_SERVICE_URI:http://auth-service.queriai.svc.cluster.local:8089}
+  predicates:
+    - Path=/api/auth/**
+  filters:
+    # NO JwtAuth filter here — auth endpoints issue tokens, they don't require them
+    - name: CircuitBreaker
+      args:
+        name: authCB
+        fallbackUri: forward:/fallback/auth
+    - name: Retry
+      args:
+        retries: 1
+        statuses: SERVICE_UNAVAILABLE
+        methods: POST
+        backoff:
+          firstBackoff: 200ms
+          maxBackoff: 1000ms
+          factor: 2
+
+# Add to services block in configmap.yml:
+# AUTH_SERVICE_URI: "http://auth-service.queriai.svc.cluster.local:8089"

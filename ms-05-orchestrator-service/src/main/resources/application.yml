@@ -1,0 +1,128 @@
+server:
+  port: 8083
+  shutdown: graceful
+
+spring:
+  application:
+    name: orchestrator-service
+
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+
+  config:
+    import: "optional:configserver:${CONFIG_SERVER_URI:http://config-server:8888}"
+  cloud:
+    config:
+      username:  configuser
+      password:  configpass
+      fail-fast: false
+      retry:
+        max-attempts: 6
+        initial-interval: 1000
+        max-interval: 10000
+        multiplier: 1.5
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: 1
+      retries: 3
+      properties:
+        spring.json.add.type.headers: false
+        linger.ms: 5
+        compression.type: snappy
+
+# ── Downstream service URIs ───────────────────────────────────────────────
+services:
+  gatekeeper-uri:  ${GATEKEEPER_URI:http://gatekeeper-service:8082}
+  ai-agent-uri:    ${AI_AGENT_URI:http://ai-agent-service:8084}
+  mcp-uri:         ${MCP_URI:http://mcp-connector-service:8083}
+  cache-uri:       ${CACHE_URI:http://cache-service:8086}
+  session-uri:     ${SESSION_URI:http://session-service:8087}
+
+# ── Orchestrator behaviour ────────────────────────────────────────────────
+orchestrator:
+  # WebClient timeout per downstream service (seconds)
+  timeouts:
+    gatekeeper-seconds: 5
+    ai-agent-seconds:   35
+    mcp-seconds:        30
+    cache-seconds:      3
+    session-seconds:    2
+
+  # Whether to call Session Service to persist history on each request
+  session-history-enabled: true
+
+  # Whether to call Gatekeeper as a separate hop or inline validate
+  gatekeeper-enabled: true
+
+  # Database schema registry — used to supply schema context to AI Agent
+  # Each entry matches a database type to its schema description
+  database-schemas:
+    MYSQL:      ${MYSQL_SCHEMA:employees(id,name,email,department,salary,hire_date)}
+    POSTGRESQL: ${PG_SCHEMA:departments(id,name,manager_id,budget,location)}
+    MONGODB:    ${MONGO_SCHEMA:orders(id,customer_id,amount,status,created_at,items)}
+
+  # Logical database names per type (passed to AI for prompt context)
+  database-names:
+    MYSQL:      ${MYSQL_DB_NAME:db_employees}
+    POSTGRESQL: ${PG_DB_NAME:db_departments}
+    MONGODB:    ${MONGO_DB_NAME:db_orders}
+
+  kafka:
+    topic-audit-logs: audit-logs
+
+# ── Resilience4j ──────────────────────────────────────────────────────────
+resilience4j:
+  circuitbreaker:
+    configs:
+      service-default:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 3
+        automaticTransitionFromOpenToHalfOpenEnabled: true
+    instances:
+      gatekeeper-cb: { baseConfig: service-default }
+      ai-agent-cb:   { baseConfig: service-default }
+      mcp-cb:        { baseConfig: service-default }
+      cache-cb:
+        slidingWindowSize: 5
+        failureRateThreshold: 60
+        waitDurationInOpenState: 10s
+      session-cb:
+        slidingWindowSize: 5
+        failureRateThreshold: 80    # session failure is low-priority
+        waitDurationInOpenState: 10s
+
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 40s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,refresh
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.queriai.orchestrator: DEBUG
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

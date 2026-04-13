@@ -1,0 +1,49 @@
+# ══════════════════════════════════════════════════════════════
+#  MCP Connector Service — managed configuration
+# ══════════════════════════════════════════════════════════════
+
+server:
+  port: 8083
+
+spring:
+  application:
+    name: mcp-connector-service
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+
+mcp:
+  connector-pool:
+    ttl-minutes:         30
+    max-size:            200
+    near-cache-enabled:  true
+    near-cache-ttl-seconds: 60
+  hikari:
+    max-pool-size:           5
+    min-idle:                1
+    connection-timeout-ms:   10000
+    idle-timeout-ms:         600000
+    max-lifetime-ms:         1800000
+    query-timeout-seconds:   10
+    read-only:               true
+  query:
+    max-rows:      1000
+    default-limit: 500
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      mysql-cb:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+      postgres-cb:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+      mongodb-cb:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s

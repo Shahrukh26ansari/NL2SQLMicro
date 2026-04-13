@@ -1,0 +1,243 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: session-service-config
+  namespace: queriai
+data:
+  SERVER_PORT: "8087"
+  SPRING_PROFILES_ACTIVE: "prod"
+  KAFKA_BROKERS: "kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092"
+  HAZELCAST_MEMBERS: "session-service.queriai.svc.cluster.local"
+  ZIPKIN_ENDPOINT: "http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE: "0.1"
+  SESSION_TTL_MINUTES:        "30"
+  SESSION_MAX_HISTORY_ENTRIES: "20"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: session-service-secret
+  namespace: queriai
+type: Opaque
+data:
+  # echo -n "your-jwt-secret" | base64
+  JWT_SECRET: Y2hhbmdlLW1lLWluLXByb2R1Y3Rpb24tbXVzdC1iZS0zMi1jaGFycy1taW4hIQ==
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: session-service
+  namespace: queriai
+  labels:
+    app: session-service
+    tier: session
+spec:
+  replicas: 2    # Minimum 2 for Hazelcast backup partition availability
+  selector:
+    matchLabels:
+      app: session-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: session-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8087"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: session-service
+      containers:
+        - name: session-service
+          image: queriai/session-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8087
+              name: http
+            - containerPort: 5704
+              name: hazelcast
+          resources:
+            requests:
+              cpu:    "200m"
+              memory: "256Mi"
+            limits:
+              cpu:    "400m"
+              memory: "512Mi"
+          envFrom:
+            - configMapRef:
+                name: session-service-config
+            - secretRef:
+                name: session-service-secret
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8087
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8087
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8087
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          # REQUIRED: session pods must be on different nodes for Hazelcast HA
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [session-service]
+              topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: session-service
+  namespace: queriai
+  labels:
+    app: session-service
+spec:
+  type: ClusterIP
+  selector:
+    app: session-service
+  ports:
+    - name: http
+      port: 8087
+      targetPort: 8087
+    - name: hazelcast
+      port: 5704
+      targetPort: 5704
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: session-service-hpa
+  namespace: queriai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: session-service
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleDown:
+      # Conservative: Hazelcast rebalances on member leave
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: session-service-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: session-service
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Services that read/write sessions
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orchestrator
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8087
+    # Hazelcast clustering between session pods
+    - from:
+        - podSelector:
+            matchLabels:
+              app: session-service
+      ports:
+        - port: 5704
+    # Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8087
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    - to:
+        - podSelector:
+            matchLabels:
+              app: session-service
+      ports:
+        - port: 5704
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

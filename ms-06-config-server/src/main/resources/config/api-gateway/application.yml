@@ -1,0 +1,46 @@
+# ══════════════════════════════════════════════════════════════
+#  API Gateway — service-specific configuration
+#  Fetched by the api-gateway service at startup.
+#  Inherits all values from shared/application.yml first.
+# ══════════════════════════════════════════════════════════════
+
+server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      httpclient:
+        connect-timeout: 3000
+        response-timeout: 30s
+
+# ── Downstream service URIs ───────────────────────────────────
+services:
+  orchestrator-uri:    http://orchestrator-service.queriai.svc.cluster.local:8081
+  gatekeeper-uri:      http://gatekeeper-service.queriai.svc.cluster.local:8082
+  mcp-connector-uri:   http://mcp-connector-service.queriai.svc.cluster.local:8083
+  ai-agent-uri:        http://ai-agent-service.queriai.svc.cluster.local:8084
+  monitoring-uri:      http://ai-monitoring-service.queriai.svc.cluster.local:8085
+  session-uri:         http://session-service.queriai.svc.cluster.local:8087
+  auth-uri:            http://auth-service.queriai.svc.cluster.local:8089
+
+# ── CORS ─────────────────────────────────────────────────────
+cors:
+  allowed-origins: ${CORS_ORIGINS:https://app.queriai.com}
+
+# ── Rate limit (can differ from shared default) ───────────────
+rate-limit:
+  capacity: 60
+  refill-tokens: 60
+  refill-period-minutes: 1
+
+# ── Resilience4j overrides ────────────────────────────────────
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s

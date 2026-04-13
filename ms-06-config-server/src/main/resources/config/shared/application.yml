@@ -1,0 +1,88 @@
+# ══════════════════════════════════════════════════════════════
+#  SHARED configuration — inherited by ALL QueryAI microservices.
+#
+#  Served at: GET /{application}/default  (any app that doesn't
+#  override these values uses them as-is)
+#
+#  Service-specific overrides live in:
+#    /api-gateway/application.yml
+#    /orchestrator/application.yml
+#    /mcp-connector/application.yml
+#    etc.
+#
+#  Sensitive values use {cipher} prefix — decrypted by Config Server.
+#  To encrypt: POST http://config-server:8888/encrypt  body=plaintext
+# ══════════════════════════════════════════════════════════════
+
+# ── Kafka (all services produce/consume) ──────────────────────
+kafka:
+  brokers: ${KAFKA_BROKERS:kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092}
+  security-protocol: ${KAFKA_SECURITY_PROTOCOL:PLAINTEXT}
+  producer:
+    acks: 1
+    retries: 3
+    linger-ms: 5
+    compression-type: snappy
+  consumer:
+    auto-offset-reset: earliest
+    max-poll-records: 100
+
+# ── Kafka topic registry (single source of truth for all topic names) ─────
+kafka-topics:
+  ai-requests:        ai-requests
+  ai-responses:       ai-responses
+  audit-logs:         audit-logs
+  system-errors:      system-errors
+  mcp-query-executed: mcp-query-executed
+  cache-events:       cache-events
+  session-events:     session-events
+  config-refresh:     config-refresh
+
+# ── Observability (uniform across all services) ───────────────
+tracing:
+  zipkin-endpoint:   ${ZIPKIN_ENDPOINT:http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans}
+  sample-rate:       ${TRACING_SAMPLE_RATE:0.1}
+
+# ── JWT (all services that validate tokens share this secret) ─
+app:
+  jwt:
+    secret:    ${JWT_SECRET:change-me-in-production-must-be-32-chars-min!!}
+    expiry-ms: 86400000
+
+# ── Rate limiting defaults (Gateway and Gatekeeper) ──────────
+rate-limit:
+  capacity:               60
+  refill-tokens:          60
+  refill-period-minutes:  1
+
+# ── Hazelcast port assignments (avoid port conflicts per service) ──────
+hazelcast:
+  ports:
+    api-gateway:      5701
+    mcp-connector:    5702
+    cache-service:    5703
+    session-service:  5704
+
+# ── Spring Boot shared defaults ───────────────────────────────
+spring:
+  mvc:
+    problem-details:
+      enabled: true
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+
+# ── Actuator defaults for all services ───────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true

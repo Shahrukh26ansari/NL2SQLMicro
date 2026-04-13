@@ -1,0 +1,57 @@
+# ══════════════════════════════════════════════════════════════
+#  initContainer — "wait for Config Server" pattern
+#
+#  Add this initContainers block to EVERY other microservice's
+#  Deployment spec. This ensures Config Server is healthy before
+#  any service starts fetching configuration.
+#
+#  Why this matters:
+#    If a pod starts before Config Server is ready, Spring Boot's
+#    fail-fast=true causes the pod to crash-loop until Config Server
+#    is available. The initContainer turns this crash-loop into a
+#    clean wait, reducing noise in logs and events.
+#
+#  Usage — add to any Deployment's spec.template.spec:
+# ══════════════════════════════════════════════════════════════
+
+# Example: patch for orchestrator-service Deployment
+# kubectl patch deployment orchestrator -n queriai --patch-file this-file.yml
+
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: wait-for-config-server
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Waiting for Config Server to be ready..."
+              until wget -q --spider \
+                --auth-no-challenge \
+                --http-user="${CONFIG_SERVER_USER}" \
+                --http-password="${CONFIG_SERVER_PASSWORD}" \
+                http://config-server.queriai.svc.cluster.local:8888/actuator/health; do
+                echo "Config Server not ready — retrying in 3s..."
+                sleep 3
+              done
+              echo "Config Server is UP — proceeding with startup."
+          env:
+            - name: CONFIG_SERVER_USER
+              valueFrom:
+                secretKeyRef:
+                  name: config-server-secret
+                  key: CONFIG_SERVER_USER
+            - name: CONFIG_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: config-server-secret
+                  key: CONFIG_SERVER_PASSWORD
+          resources:
+            requests:
+              cpu:    "10m"
+              memory: "16Mi"
+            limits:
+              cpu:    "50m"
+              memory: "32Mi"

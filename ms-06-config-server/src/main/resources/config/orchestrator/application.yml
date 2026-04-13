@@ -1,0 +1,53 @@
+# ══════════════════════════════════════════════════════════════
+#  Orchestrator Service — managed configuration
+# ══════════════════════════════════════════════════════════════
+
+server:
+  port: 8081
+
+spring:
+  application:
+    name: orchestrator-service
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+
+# ── AI Provider configuration ─────────────────────────────────
+# Sensitive keys use {cipher} — decrypted by Config Server.
+# To generate: POST http://config-server:8888/encrypt  body=sk-...
+ai:
+  ollama:
+    base-url:  ${OLLAMA_BASE_URL:http://ollama.queriai.svc.cluster.local:11434}
+    model:     ${OLLAMA_MODEL:llama3.2}
+  openai:
+    api-key:   ${OPENAI_API_KEY:{cipher}ENCRYPTED_KEY_PLACEHOLDER}
+    model:     gpt-4o
+  anthropic:
+    api-key:   ${ANTHROPIC_API_KEY:{cipher}ENCRYPTED_KEY_PLACEHOLDER}
+    model:     claude-3-5-sonnet-20241022
+  gemini:
+    api-key:   ${GEMINI_API_KEY:{cipher}ENCRYPTED_KEY_PLACEHOLDER}
+    model:     gemini-1.5-pro
+
+# ── AI routing thresholds ─────────────────────────────────────
+# @RefreshScope beans pick these up on /actuator/busrefresh
+orchestrator:
+  complexity-threshold-cloud: 7    # score >= 7 → cloud AI
+  complexity-threshold-hybrid: 4   # score 4-6  → try local, fallback cloud
+  max-retries: 2
+  fallback-enabled: true
+
+# ── Cache service integration ─────────────────────────────────
+cache:
+  enabled: true
+  service-url: http://cache-service.queriai.svc.cluster.local:8086
+
+# ── Session service integration ───────────────────────────────
+session:
+  service-url: http://session-service.queriai.svc.cluster.local:8087
+  touch-on-request: true
+
+# ── MCP connector integration ─────────────────────────────────
+mcp:
+  service-url: http://mcp-connector-service.queriai.svc.cluster.local:8083
+  timeout-seconds: 25

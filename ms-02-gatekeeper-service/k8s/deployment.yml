@@ -1,0 +1,258 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-config
+  namespace: queriai
+  labels:
+    app: gatekeeper-service
+    tier: security
+data:
+  SERVER_PORT:            "8082"
+  SPRING_PROFILES_ACTIVE: "prod"
+  KAFKA_BROKERS:          "kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092"
+  CONFIG_SERVER_URI:      "http://config-server.queriai.svc.cluster.local:8888"
+  HAZELCAST_MEMBERS:      "gatekeeper-service.queriai.svc.cluster.local"
+  ZIPKIN_ENDPOINT:        "http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE:    "0.1"
+  # Gatekeeper-specific overrides (also served via Config Server)
+  GATEKEEPER_RATE_LIMIT_CAPACITY:            "60"
+  GATEKEEPER_VALIDATION_MIN_LENGTH:          "3"
+  GATEKEEPER_VALIDATION_MAX_LENGTH:          "2000"
+  GATEKEEPER_COMPLEXITY_CLOUD_THRESHOLD:     "7"
+  GATEKEEPER_COMPLEXITY_HYBRID_THRESHOLD:    "4"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gatekeeper-secret
+  namespace: queriai
+type: Opaque
+data:
+  # echo -n "configuser" | base64
+  CONFIG_SERVER_USER:     Y29uZmlndXNlcg==
+  CONFIG_SERVER_PASSWORD: Y29uZmlncGFzcw==
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gatekeeper-service
+  namespace: queriai
+  labels:
+    app: gatekeeper-service
+    tier: security
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gatekeeper-service
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: gatekeeper-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8082"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: gatekeeper-service
+      containers:
+        - name: gatekeeper-service
+          image: queriai/gatekeeper-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8082
+              name: http
+            - containerPort: 5705
+              name: hazelcast
+          resources:
+            requests:
+              cpu:    "300m"
+              memory: "256Mi"
+            limits:
+              cpu:    "600m"
+              memory: "512Mi"
+          envFrom:
+            - configMapRef:
+                name: gatekeeper-config
+            - secretRef:
+                name: gatekeeper-secret
+          # Wait for Config Server before starting
+          initContainers: []  # add init-container-patch from config-server k8s/ if needed
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8082
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8082
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8082
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [gatekeeper-service]
+              topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gatekeeper-service
+  namespace: queriai
+  labels:
+    app: gatekeeper-service
+spec:
+  type: ClusterIP
+  selector:
+    app: gatekeeper-service
+  ports:
+    - name: http
+      port: 8082
+      targetPort: 8082
+    - name: hazelcast
+      port: 5705
+      targetPort: 5705
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gatekeeper-hpa
+  namespace: queriai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gatekeeper-service
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65   # regex matching is CPU-intensive
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gatekeeper-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: gatekeeper-service
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # API Gateway and Orchestrator are the only callers
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+        - podSelector:
+            matchLabels:
+              app: orchestrator
+      ports:
+        - port: 8082
+    # Hazelcast clustering
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gatekeeper-service
+      ports:
+        - port: 5705
+    # Prometheus
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8082
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gatekeeper-service
+      ports:
+        - port: 5705
+    - to:
+        - podSelector:
+            matchLabels:
+              app: config-server
+      ports:
+        - port: 8888
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

@@ -1,0 +1,119 @@
+# ═══════════════════════════════════════════════════════════════
+#  NetworkPolicy — mcp-connector
+#
+#  CRITICAL security rule:
+#    The MCP Connector Service has direct access to production databases.
+#    It MUST only accept traffic from trusted internal services.
+#    This policy enforces that at the network layer.
+#
+#  Inbound allowed FROM:
+#    - orchestrator-service  (primary caller — sends execute requests)
+#    - api-gateway           (test-connection + pool stats endpoints)
+#    - prometheus            (metrics scraping)
+#
+#  Inbound BLOCKED:
+#    - Everything else (including other pods in the namespace)
+#    - All external / internet traffic
+#
+#  Outbound allowed TO:
+#    - Database hosts (any port) — we don't restrict egress DB ports
+#      because dynamic connector creation targets arbitrary hosts
+#    - Kafka brokers (9092)
+#    - Zipkin (9411)
+#    - Hazelcast peers (5702)
+#    - DNS (53)
+# ═══════════════════════════════════════════════════════════════
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-connector-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: mcp-connector
+
+  policyTypes:
+    - Ingress
+    - Egress
+
+  ingress:
+    # Orchestrator Service — execute and test-connection
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orchestrator
+      ports:
+        - port: 8083
+
+    # API Gateway — admin endpoints (evict, pool stats)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8083
+
+    # Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+          podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - port: 8083
+
+    # Hazelcast cluster communication (between MCP pods)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: mcp-connector
+      ports:
+        - port: 5702
+
+  egress:
+    # Kafka brokers
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+
+    # Zipkin tracing
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+
+    # Hazelcast peer discovery
+    - to:
+        - podSelector:
+            matchLabels:
+              app: mcp-connector
+      ports:
+        - port: 5702
+
+    # DNS resolution (required for all pods)
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+
+    # Database egress — dynamic hosts on standard DB ports
+    # MySQL: 3306, PostgreSQL: 5432, MongoDB: 27017
+    # Adjust the CIDR blocks to match your actual DB subnet
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8      # internal cluster network
+      ports:
+        - port: 3306
+        - port: 5432
+        - port: 27017

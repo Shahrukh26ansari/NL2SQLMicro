@@ -1,0 +1,262 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orchestrator-config
+  namespace: queriai
+data:
+  SERVER_PORT:            "8081"
+  SPRING_PROFILES_ACTIVE: "prod"
+  KAFKA_BROKERS:          "kafka-broker-0.kafka.queriai.svc.cluster.local:9092,kafka-broker-1.kafka.queriai.svc.cluster.local:9092"
+  CONFIG_SERVER_URI:      "http://config-server.queriai.svc.cluster.local:8888"
+  GATEKEEPER_URI:         "http://gatekeeper-service.queriai.svc.cluster.local:8082"
+  AI_AGENT_URI:           "http://ai-agent-service.queriai.svc.cluster.local:8084"
+  MCP_URI:                "http://mcp-connector-service.queriai.svc.cluster.local:8083"
+  CACHE_URI:              "http://cache-service.queriai.svc.cluster.local:8086"
+  SESSION_URI:            "http://session-service.queriai.svc.cluster.local:8087"
+  ZIPKIN_ENDPOINT:        "http://zipkin.monitoring.svc.cluster.local:9411/api/v2/spans"
+  TRACING_SAMPLE_RATE:    "0.1"
+  # Database names and schemas (used to build AI Agent prompt context)
+  MYSQL_DB_NAME:    "db_employees"
+  PG_DB_NAME:       "db_departments"
+  MONGO_DB_NAME:    "db_orders"
+  MYSQL_SCHEMA:     "employees(id,name,email,department,salary,title,hire_date,is_active)"
+  PG_SCHEMA:        "departments(id,name,manager_id,budget,location)"
+  MONGO_SCHEMA:     "orders(id,customer_id,amount,status,created_at,items)"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: orchestrator-secret
+  namespace: queriai
+type: Opaque
+data:
+  CONFIG_SERVER_USER:     Y29uZmlndXNlcg==
+  CONFIG_SERVER_PASSWORD: Y29uZmlncGFzcw==
+  # Database credentials (Orchestrator passes these to MCP Connector)
+  # echo -n "jdbc:mysql://mysql:3306/db_employees?..." | base64
+  MYSQL_URL:   amRiYzpteXNxbDovL215c3FsOjMzMDYvZGJfZW1wbG95ZWVz
+  MYSQL_USER:  cm9vdA==
+  MYSQL_PASS:  cm9vdA==
+  PG_URL:      amRiYzpwb3N0Z3Jlc3FsOi8vcG9zdGdyZXM6NTQzMi9kYl9kZXBhcnRtZW50cw==
+  PG_USER:     cG9zdGdyZXM=
+  PG_PASS:     cG9zdGdyZXM=
+  MONGO_URI:   bW9uZ29kYjovL21vbmdvOjI3MDE3L2RiX29yZGVycw==
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator-service
+  namespace: queriai
+  labels:
+    app: orchestrator
+    tier: orchestration
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: orchestrator
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8081"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: orchestrator
+          image: queriai/orchestrator-service:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8081
+              name: http
+          resources:
+            requests:
+              cpu:    "300m"
+              memory: "384Mi"
+            limits:
+              cpu:    "600m"
+              memory: "768Mi"
+          envFrom:
+            - configMapRef:
+                name: orchestrator-config
+            - secretRef:
+                name: orchestrator-secret
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8081
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8081
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8081
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [orchestrator]
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator-service
+  namespace: queriai
+spec:
+  type: ClusterIP
+  selector:
+    app: orchestrator
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: orchestrator-hpa
+  namespace: queriai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: orchestrator-service
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orchestrator-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: orchestrator
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Only API Gateway routes to the Orchestrator
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8081
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8081
+  egress:
+    # All downstream service calls
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gatekeeper-service
+      ports:
+        - port: 8082
+    - to:
+        - podSelector:
+            matchLabels:
+              app: ai-agent-service
+      ports:
+        - port: 8084
+    - to:
+        - podSelector:
+            matchLabels:
+              app: mcp-connector-service
+      ports:
+        - port: 8083
+    - to:
+        - podSelector:
+            matchLabels:
+              app: cache-service
+      ports:
+        - port: 8086
+    - to:
+        - podSelector:
+            matchLabels:
+              app: session-service
+      ports:
+        - port: 8087
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    - to:
+        - podSelector:
+            matchLabels:
+              app: config-server
+      ports:
+        - port: 8888
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

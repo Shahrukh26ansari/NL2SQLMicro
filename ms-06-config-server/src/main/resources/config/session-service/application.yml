@@ -1,0 +1,17 @@
+# ══════════════════════════════════════════════════════════════
+#  Session Service — managed configuration
+# ══════════════════════════════════════════════════════════════
+
+server:
+  port: 8087
+
+spring:
+  application:
+    name: session-service
+
+session:
+  ttl-minutes:          30
+  max-history-entries:  20
+  hazelcast:
+    map-name: queriai-sessions
+    port:     5704

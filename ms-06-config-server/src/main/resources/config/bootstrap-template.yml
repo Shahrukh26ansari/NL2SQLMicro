@@ -1,0 +1,51 @@
+# ══════════════════════════════════════════════════════════════
+#  bootstrap.yml template — add this to EACH microservice
+#
+#  This file is read BEFORE application.yml on startup.
+#  It tells Spring where to fetch the real config from.
+#
+#  Copy this to src/main/resources/bootstrap.yml in each service
+#  and replace:
+#    YOUR_SERVICE_NAME  → api-gateway | orchestrator-service | etc.
+#    PROFILE            → default | prod | staging
+#
+#  The Config Server URL and credentials are injected from K8s Secrets
+#  into the pod environment — never hardcode credentials here.
+# ══════════════════════════════════════════════════════════════
+
+spring:
+  application:
+    name: YOUR_SERVICE_NAME   # e.g. orchestrator-service
+
+  config:
+    # Spring Boot 2.4+ style — preferred over spring.cloud.config.uri
+    import: "configserver:${CONFIG_SERVER_URI:http://config-server:8888}"
+
+  cloud:
+    config:
+      uri:      ${CONFIG_SERVER_URI:http://config-server:8888}
+      username: ${CONFIG_SERVER_USER:configuser}
+      password: ${CONFIG_SERVER_PASSWORD:configpass}
+      label:    ${CONFIG_GIT_BRANCH:main}      # Git branch to read from
+      profile:  ${SPRING_PROFILES_ACTIVE:default}
+
+      # CRITICAL: fail fast if Config Server is unreachable.
+      # Prevents services starting with wrong/empty config.
+      fail-fast: true
+
+      # Retry config — attempt to reach Config Server up to 6 times
+      # before failing (allows Config Server to start first in the cluster)
+      retry:
+        initial-interval:     1000   # 1 second
+        max-interval:         10000  # 10 seconds max backoff
+        max-attempts:         6
+        multiplier:           1.5
+
+  # Spring Cloud Bus — subscribe to config refresh events from Kafka
+  # Each microservice that has @RefreshScope beans needs this.
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+
+# ── Local fallback (used when Config Server is unreachable in dev) ────────
+# Uncomment to allow startup with local application.yml if Config Server is down
+# spring.cloud.config.fail-fast: false

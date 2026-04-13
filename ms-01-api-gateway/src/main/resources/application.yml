@@ -1,0 +1,263 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+
+  # ── Route definitions (all downstream services route through here) ──────────
+  cloud:
+    gateway:
+      # Global CORS — Angular frontend on any origin in dev; tighten in prod
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowedOriginPatterns:
+              - "${CORS_ORIGINS:http://localhost:4200}"
+            allowedMethods: [GET, POST, PUT, DELETE, OPTIONS]
+            allowedHeaders: ["*"]
+            allowCredentials: true
+            maxAge: 3600
+
+      # Default filters applied to EVERY route
+      default-filters:
+#        - name: RequestRateLimiter          # Bucket4j-backed (see RateLimitConfig)
+#          args:
+#            rate-limiter: "#{@ipRateLimiter}"
+#            key-resolver:  "#{@ipKeyResolver}"
+        - AddResponseHeader=X-Gateway, QueryAI-Gateway/1.0
+        - AddResponseHeader=X-Content-Type-Options, nosniff
+        - AddResponseHeader=X-Frame-Options, DENY
+        - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials
+
+      routes:
+
+        # ── AI Gatekeeper Service ──────────────────────────────────────────────
+        - id: gatekeeper-service
+          uri: ${GATEKEEPER_URI:lb://gatekeeper-service}
+          predicates:
+            - Path=/api/gatekeeper/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: gatekeeperCB
+                fallbackUri: forward:/fallback/gatekeeper
+            - name: Retry
+              args:
+                retries: 2
+                statuses: SERVICE_UNAVAILABLE
+                methods: POST
+                backoff:
+                  firstBackoff: 200ms
+                  maxBackoff: 1000ms
+                  factor: 2
+            - StripPrefix=0            # keep /api/gatekeeper prefix
+            - JwtAuth                  # custom JWT filter
+
+        # ── Orchestrator Service ───────────────────────────────────────────────
+        - id: orchestrator-service
+          uri: ${ORCHESTRATOR_URI:lb://orchestrator-service}
+          predicates:
+            - Path=/api/query/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: orchestratorCB
+                fallbackUri: forward:/fallback/orchestrator
+            - name: Retry
+              args:
+                retries: 2
+                statuses: SERVICE_UNAVAILABLE,INTERNAL_SERVER_ERROR
+                methods: POST
+                backoff:
+                  firstBackoff: 300ms
+                  maxBackoff: 2000ms
+                  factor: 2
+            - JwtAuth
+            - name: RequestSize
+              args:
+                maxSize: 10KB  # prevent huge payloads
+
+        # ── MCP Connector Service ──────────────────────────────────────────────
+        - id: mcp-connector-service
+          uri: ${MCP_URI:lb://mcp-connector-service}
+          predicates:
+            - Path=/api/mcp/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: mcpCB
+                fallbackUri: forward:/fallback/mcp
+            - JwtAuth
+
+        # ── AI Monitoring Service ──────────────────────────────────────────────
+        - id: ai-monitoring-service
+          uri: ${MONITORING_URI:lb://ai-monitoring-service}
+          predicates:
+            - Path=/api/metrics/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: monitoringCB
+                fallbackUri: forward:/fallback/monitoring
+            - JwtAuth
+
+        # ── Cache Service ──────────────────────────────────────────────────────
+        - id: cache-service
+          uri: ${CACHE_URI:lb://cache-service}
+          predicates:
+            - Path=/api/cache/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: cacheCB
+                fallbackUri: forward:/fallback/cache
+            - JwtAuth
+
+        # ── Audit & Logging Service ────────────────────────────────────────────
+        - id: audit-service
+          uri: ${AUDIT_URI:lb://audit-service}
+          predicates:
+            - Path=/api/audit/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: auditCB
+                fallbackUri: forward:/fallback/audit
+            - JwtAuth
+
+        # ── Public health + provider info (no JWT required) ───────────────────
+        - id: public-health
+          uri: ${ORCHESTRATOR_URI:lb://orchestrator-service}
+          predicates:
+            - Path=/api/health, /api/providers
+          # No JwtAuth — public endpoints for frontend provider/DB discovery
+
+        # ── Auth Service (NO JWT filter — issues tokens) ───────────────────────
+        - id: auth-service
+          uri: ${AUTH_URI:lb://auth-service}
+          predicates:
+            - Path=/api/auth/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: authCB
+                fallbackUri: forward:/fallback/auth
+            - name: Retry
+              args:
+                retries: 1
+                statuses: SERVICE_UNAVAILABLE
+                methods: POST
+
+        # ── Config Service (internal only, no external exposure needed) ─────────
+        - id: config-service
+          uri: ${CONFIG_URI:lb://config-service}
+          predicates:
+            - Path=/api/config/**
+            - Header=X-Internal-Call, true    # only routed from internal callers
+          filters:
+            - JwtAuth
+
+      # Resilience4j circuit-breaker config (inline — can also use
+      # resilience4j.circuitbreaker.instances.* in a separate profile)
+      httpclient:
+        connect-timeout: 3000
+        response-timeout: 30s
+        pool:
+          type: fixed
+          max-connections: 200
+
+# ── JWT ──────────────────────────────────────────────────────────────────────
+app:
+  jwt:
+    secret: 5367566B59703373367639792F423F4528482B4D6251655468576D5A71347437
+    # public endpoints that bypass the JwtAuthFilter
+    public-paths:
+      - /api/auth/login
+      - /api/auth/register
+      - /api/health
+      - /api/providers
+      - /actuator/health
+      - /fallback/**
+
+  rate-limit:
+    capacity: 60          # tokens in bucket
+    refill-tokens: 60     # tokens restored per refill-period
+    refill-period-minutes: 1
+
+# ── Resilience4j ─────────────────────────────────────────────────────────────
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+        permittedNumberOfCallsInHalfOpenState: 3
+        automaticTransitionFromOpenToHalfOpenEnabled: true
+
+    instances:
+      orchestratorCB:
+        baseConfig: default
+      gatekeeperCB:
+        baseConfig: default
+      mcpCB:
+        baseConfig: default
+      monitoringCB:
+        baseConfig: default
+      cacheCB:
+        baseConfig: default
+
+      auditCB:
+        baseConfig: default
+        failureRateThreshold: 70
+        waitDurationInOpenState: 5s
+
+      authCB:
+        baseConfig: default
+        failureRateThreshold: 60
+        waitDurationInOpenState: 5s
+
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 25s
+
+# ── Eureka (Service Discovery) ────────────────────────────────────────────────
+# Enable when running in Kubernetes with Spring Cloud Netflix or Consul.
+# For pure K8s, switch to spring.cloud.kubernetes.discovery.enabled=true
+eureka:
+  client:
+    enabled: ${EUREKA_ENABLED:true}
+    service-url:
+      defaultZone: ${EUREKA_URL:http://localhost:8761/eureka}
+  instance:
+    prefer-ip-address: true
+
+# ── Actuator ─────────────────────────────────────────────────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,gateway
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}   # 100% in dev; 0.1 in prod
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging:
+  level:
+    com.queriai.gateway: DEBUG
+    org.springframework.cloud.gateway: INFO
+    io.github.resilience4j: WARN
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

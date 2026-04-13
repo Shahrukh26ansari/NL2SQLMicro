@@ -1,0 +1,193 @@
+# ══════════════════════════════════════════════════════════════
+#  Deployment — config-server
+#
+#  Startup order dependency:
+#   Config Server must start BEFORE any other service.
+#   Use K8s initContainers in other services to wait:
+#
+#   initContainers:
+#     - name: wait-for-config
+#       image: busybox
+#       command: ['sh', '-c',
+#         'until wget -qO- http://config-server:8888/actuator/health
+#          | grep UP; do sleep 2; done']
+# ══════════════════════════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: config-server
+  namespace: queriai
+  labels:
+    app: config-server
+    tier: infrastructure
+spec:
+  # 2 replicas for HA. Both serve the same Git-backed config.
+  # Git is the source of truth — both pods serve identical content.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: config-server
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: config-server
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8888"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: config-server
+      containers:
+        - name: config-server
+          image: queriai/config-server:1.0.0
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8888
+              name: http
+          # Config Server is lightweight — very small footprint
+          resources:
+            requests:
+              cpu:    "100m"
+              memory: "256Mi"
+            limits:
+              cpu:    "300m"
+              memory: "512Mi"
+          envFrom:
+            - configMapRef:
+                name: config-server-config
+            - secretRef:
+                name: config-server-secret
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8888
+            # Allow 60s start — Git clone can take time on cold start
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8888
+            periodSeconds: 15
+            failureThreshold: 3
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8888
+            periodSeconds: 5
+            failureThreshold: 2
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: false   # Git needs to write .git directory
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: git-workspace
+              mountPath: /home/queriai      # Git clones here
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: git-workspace
+          emptyDir: {}                      # ephemeral — re-clones on pod restart
+        - name: tmp
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [config-server]
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: config-server
+  namespace: queriai
+  labels:
+    app: config-server
+spec:
+  type: ClusterIP
+  selector:
+    app: config-server
+  ports:
+    - name: http
+      port: 8888
+      targetPort: 8888
+---
+# Config Server does not auto-scale — it is stateless and lightweight.
+# 2 fixed replicas provide adequate HA for config fetch traffic.
+# HPA is omitted intentionally.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: config-server-netpol
+  namespace: queriai
+spec:
+  podSelector:
+    matchLabels:
+      app: config-server
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # All internal services fetch their config from this server
+    - from:
+        - podSelector: {}    # any pod in the queriai namespace
+      ports:
+        - port: 8888
+    # Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8888
+  egress:
+    # Git repository access (GitHub/GitLab HTTPS)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0   # external Git host — can be tightened to specific IP
+      ports:
+        - port: 443
+        - port: 22   # SSH git (if using SSH key auth)
+    # Kafka for Spring Cloud Bus (publish config-refresh events)
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kafka
+      ports:
+        - port: 9092
+    # Zipkin tracing
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 9411
+    # DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

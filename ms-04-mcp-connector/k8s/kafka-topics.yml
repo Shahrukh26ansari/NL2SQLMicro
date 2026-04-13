@@ -1,0 +1,73 @@
+# ═══════════════════════════════════════════════════════════════
+#  Kafka Topic Provisioning — MCP Connector Service
+#
+#  Run this Job once during platform bootstrap to create the
+#  topics this service produces to.
+#
+#  Topic design decisions:
+#
+#  mcp-query-executed
+#    partitions: 12  → supports 12 parallel consumer threads
+#    replication: 3  → survives 2 broker failures
+#    retention: 7d   → audit trail window
+#    cleanup: delete → time-based retention (not compacted)
+#
+#  mcp-connector-events
+#    partitions: 6   → low-volume lifecycle events
+#    replication: 3
+#    retention: 3d
+#
+#  system-errors
+#    partitions: 3   → low-volume; alerting use case
+#    replication: 3
+#    retention: 14d  → longer retention for post-incident analysis
+# ═══════════════════════════════════════════════════════════════
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topic-setup
+  namespace: queriai
+  labels:
+    app: kafka-admin
+spec:
+  ttlSecondsAfterFinished: 300    # clean up job pod after 5min
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: kafka-admin
+          image: confluentinc/cp-kafka:7.6.0
+          command:
+            - /bin/bash
+            - -c
+            - |
+              BROKERS="kafka-broker-0.kafka.queriai.svc.cluster.local:9092"
+
+              echo "Creating mcp-query-executed..."
+              kafka-topics --bootstrap-server $BROKERS \
+                --create --if-not-exists \
+                --topic mcp-query-executed \
+                --partitions 12 \
+                --replication-factor 3 \
+                --config retention.ms=604800000 \
+                --config cleanup.policy=delete
+
+              echo "Creating mcp-connector-events..."
+              kafka-topics --bootstrap-server $BROKERS \
+                --create --if-not-exists \
+                --topic mcp-connector-events \
+                --partitions 6 \
+                --replication-factor 3 \
+                --config retention.ms=259200000
+
+              echo "Creating system-errors..."
+              kafka-topics --bootstrap-server $BROKERS \
+                --create --if-not-exists \
+                --topic system-errors \
+                --partitions 3 \
+                --replication-factor 3 \
+                --config retention.ms=1209600000
+
+              echo "Topics created. Listing:"
+              kafka-topics --bootstrap-server $BROKERS --list

@@ -1,0 +1,101 @@
+server:
+  port: 8085
+  shutdown: graceful
+
+spring:
+  application:
+    name: ai-monitoring-service
+  config:
+    import: "optional:configserver:${CONFIG_SERVER_URI:http://localhost:8888}"
+  cloud:
+    config:
+      username:  ${CONFIG_SERVER_USER:configuser}
+      password:  ${CONFIG_SERVER_PASSWORD:configpass}
+      fail-fast: false
+      retry:
+        max-attempts: 6
+        initial-interval: 1000
+        max-interval: 10000
+        multiplier: 1.5
+  datasource:
+    url:      ${MONITORING_DB_URL:jdbc:mysql://localhost:3306/monitoring_db?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true}
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      pool-name:         monitoring-pool
+      maximum-pool-size: 10
+      minimum-idle:      2
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQLDialect
+        jdbc.batch_size: 50
+        order_inserts: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    consumer:
+      group-id: ai-monitoring-group
+      auto-offset-reset: earliest
+      key-deserializer:   org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "com.queriai.*"
+        spring.json.use.type.headers:  false
+        max.poll.records: 100
+    listener:
+      ack-mode: BATCH
+      concurrency: 3
+
+# ── AI cost model (used for cost estimation) ──────────────────────────────
+# Prices in USD per 1000 tokens. Update when provider pricing changes.
+# These are config-driven so they can be updated via Config Server
+# without redeploying (with @RefreshScope on the cost calculator bean).
+monitoring:
+  cost-per-1k-tokens:
+    OPENAI:    0.005     # GPT-4o input cost (approximate)
+    CLAUDE:    0.003     # Claude 3.5 Sonnet input cost (approximate)
+    GEMINI:    0.00125   # Gemini 1.5 Pro input cost (approximate)
+    OLLAMA:    0.0       # Free — local model
+    AUTO:      0.003     # Default estimate
+  kafka:
+    topics:
+      ai-requests:        ai-requests
+      ai-responses:       ai-responses
+      mcp-query-executed: mcp-query-executed
+  # Data retention for metrics
+  retention-days: 180   # 6 months of metrics
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,refresh
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:0.1}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.queriai.monitoring: DEBUG
+    org.hibernate.SQL:       WARN
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"

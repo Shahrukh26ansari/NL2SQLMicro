@@ -1,0 +1,97 @@
+server:
+  port: 8082
+  shutdown: graceful
+
+spring:
+  application:
+    name: gatekeeper-service
+
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+
+  # ── Config Server ──────────────────────────────────────────────────────────
+  config:
+    import: "optional:configserver:${CONFIG_SERVER_URI:http://localhost:8888}"
+  cloud:
+    config:
+      username:  ${CONFIG_SERVER_USER:configuser}
+      password:  ${CONFIG_SERVER_PASSWORD:configpass}
+      fail-fast: false
+      retry:
+        max-attempts: 6
+        initial-interval: 1000
+        max-interval: 10000
+        multiplier: 1.5
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: 1
+      retries: 3
+      properties:
+        spring.json.add.type.headers: false
+        linger.ms: 5
+        compression.type: snappy
+
+# ── Gatekeeper configuration ─────────────────────────────────────────────
+gatekeeper:
+  # Rate limiting — Hazelcast-backed Bucket4j
+  rate-limit:
+    capacity:              60     # token bucket capacity
+    refill-tokens:         60     # tokens restored per refill-period
+    refill-period-minutes: 1
+
+  # Query validation
+  validation:
+    min-length:  3
+    max-length:  2000
+
+  # Complexity scoring thresholds (drives AI provider selection)
+  complexity:
+    cloud-threshold:  7    # score >= 7 → route to cloud AI
+    hybrid-threshold: 4    # score 4–6 → try local first, fallback cloud
+
+  # Supported AI providers and databases (drives validation)
+  allowed-providers:
+    - AUTO
+    - OPENAI
+    - CLAUDE
+    - GEMINI
+    - OLLAMA
+
+  allowed-databases:
+    - MYSQL
+    - POSTGRESQL
+    - MONGODB
+
+  # Kafka topics
+  kafka:
+    topic-audit-logs:    audit-logs
+    topic-system-errors: system-errors
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics,refresh
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLE_RATE:1.0}
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  level:
+    com.queriai.gatekeeper: DEBUG
+  pattern:
+    console: "%d{HH:mm:ss} [%X{traceId}/%X{spanId}] %-5level %logger{36} - %msg%n"
